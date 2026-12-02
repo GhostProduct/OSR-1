@@ -1,0 +1,181 @@
+# Blop + MIDI in, chord loop, battery: tests/midi.txt
+#   python3 fm1-base/tools/build.py . --host && build/host/blop_host tests/midi.txt build/host
+wait 600
+# notes from the TRS jack play the keys (F3 = 53 .. G5 = 79); rhythm OFF: the chord sounds while the note is held
+midi TRS 90 3c 64
+wait 40
+expect active 1
+expect chord 7
+midi TRS 80 3c 00
+wait 40
+expect active 0
+# note on with velocity 0 is a note off
+midi TRS 90 40 50
+wait 40
+expect chord 11
+midi TRS 90 40 00
+wait 40
+expect active 0
+# USB notes too; a note outside the keys folds by octaves (40 -> key 11, 84 -> key 19)
+midi USB 90 28 50
+wait 40
+expect chord 11
+midi USB 80 28 00
+wait 40
+midi USB 90 54 50
+wait 40
+expect chord 19
+midi USB 80 54 00
+wait 40
+expect active 0
+# any channel
+midi TRS 95 3c 64
+wait 40
+expect active 1
+midi TRS 85 3c 00
+wait 40
+expect active 0
+# with a rhythm the chord latches; CC 123 (all notes off) stops it
+turn ALGO 8
+wait 30
+midi TRS 90 3c 64
+midi TRS 80 3c 00
+wait 40
+expect active 1
+midi TRS B0 7b 00
+wait 40
+expect active 0
+turn ALGO -8
+wait 30
+# MIDI clock from the jack sets the tempo (~120 BPM: a clock every 20.8 ms)
+midi TRS f8
+wait 19
+midi TRS f8
+wait 19
+midi TRS f8
+wait 19
+midi TRS f8
+wait 19
+midi TRS f8
+wait 19
+midi TRS f8
+wait 19
+midi TRS f8
+wait 19
+midi TRS f8
+wait 19
+midi TRS f8
+wait 19
+midi TRS f8
+wait 19
+midi TRS f8
+wait 19
+midi TRS f8
+wait 19
+midi TRS f8
+wait 19
+midi TRS f8
+wait 19
+midi TRS f8
+wait 19
+midi TRS f8
+wait 19
+midi TRS f8
+wait 19
+midi TRS f8
+wait 19
+midi TRS f8
+wait 19
+midi TRS f8
+wait 19
+midi TRS f8
+wait 19
+midi TRS f8
+wait 19
+midi TRS f8
+wait 19
+midi TRS f8
+wait 19
+midi TRS f8
+wait 19
+midi TRS f8
+wait 19
+midi TRS f8
+wait 19
+midi TRS f8
+wait 19
+midi TRS f8
+wait 19
+midi TRS f8
+wait 19
+midi TRS f8
+wait 19
+midi TRS f8
+wait 19
+midi TRS f8
+wait 19
+midi TRS f8
+wait 19
+midi TRS f8
+wait 19
+midi TRS f8
+wait 19
+midi TRS f8
+wait 19
+midi TRS f8
+wait 19
+midi TRS f8
+wait 19
+midi TRS f8
+wait 19
+midi TRS f8
+wait 19
+midi TRS f8
+wait 19
+midi TRS f8
+wait 19
+midi TRS f8
+wait 19
+midi TRS f8
+wait 19
+midi TRS f8
+wait 19
+midi TRS f8
+wait 19
+midi TRS f8
+wait 19
+midi TRS f8
+wait 19
+midi TRS f8
+wait 19
+midi TRS f8
+wait 19
+midi TRS f8
+wait 19
+midi TRS f8
+wait 19
+midi TRS f8
+wait 19
+midi TRS f8
+wait 19
+midi TRS f8
+wait 19
+midi TRS f8
+wait 19
+midi TRS f8
+wait 19
+midi TRS f8
+wait 19
+midi TRS f8
+wait 19
+expect syncbpm 119
+expect clock_port 2
+# only one clock at a time: USB clocks in the next half second are ignored
+clock 5 30
+expect clock_port 2
+# quiet for a while: USB takes over
+wait 700
+clock 3 21
+expect clock_port 0
+wait 700
+shot midi.png

@@ -1,0 +1,107 @@
+# the chord loop with a steady outside clock (USB): REC records, PLAY plays, SEQ held clears
+wait 600
+# tempo from the host: 60 clocks, then Start; each clock after it is 1/6 of a 16th
+clock 60 21
+midi USB fa
+clock 1 21
+# empty loop: PLAY says so and does not start
+tap PLAY
+wait 30
+expect loop_play 0
+# REC at step 0
+tap REC
+wait 20
+expect loop_rec 1
+expect loop_play 1
+key 7 down
+wait 20
+clock 12 21
+key 7 up
+wait 20
+clock 36 21
+key 9 down
+wait 20
+clock 12 21
+key 9 up
+wait 20
+expect loop_n 4
+tap REC
+wait 20
+expect loop_rec 0
+expect loop_play 1
+shot loop_play.png
+# the loop plays on: at pos 384 (step 64 = step 0) chord 7 again, gone at step 2, chord 9 at step 8
+clock 324 21
+wait 30
+expect chord 7
+expect active 1
+clock 12 21
+wait 30
+expect active 0
+clock 36 21
+wait 30
+expect chord 9
+expect active 1
+clock 12 21
+wait 30
+expect active 0
+# PLAY stops the loop; PLAY again starts it
+tap PLAY
+wait 30
+expect loop_play 0
+clock 400 21
+wait 30
+expect active 0
+tap PLAY
+wait 30
+expect loop_play 1
+# overdub: REC while it plays adds to it (chord 14 at the step where we are)
+tap REC
+wait 20
+expect loop_rec 1
+key 14 down
+wait 20
+key 14 up
+wait 20
+expect loop_n 6
+tap REC
+wait 20
+expect loop_rec 0
+# SEQ: a tap only says how; held 1 s clears
+tap SEQ
+wait 30
+expect loop_n 6
+press SEQ
+wait 1100
+release SEQ
+wait 30
+expect loop_n 0
+expect loop_play 0
+# latch (a rhythm): a single chord recorded and replayed must not toggle itself off on the next pass
+turn ALGO 8
+wait 30
+midi USB fc
+midi USB fa
+clock 1 21
+tap REC
+wait 20
+key 7 down
+wait 20
+key 7 up
+wait 20
+tap REC
+wait 20
+expect loop_n 2
+clock 390 21
+wait 30
+expect active 1
+expect chord 7
+clock 384 21
+wait 30
+expect active 1
+expect chord 7
+tap PLAY
+wait 30
+expect loop_play 0
+expect active 0
+shot loop_stop.png

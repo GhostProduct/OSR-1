@@ -19,10 +19,18 @@
  *                   GLO   drums: pattern (each with its own kit), kick, hi-hat, rim
  *   bottom row      HOME  back to the main page (held: the title, BLOP by Obsimo)
  *                   SAVE  step back: the creature in its bowl, the music heard from outside the room
- *                   ARP   the aquarium's light   SEQ  a pirouette   PLAY  hide the info (just the picture)
- *                   REC   feed it
+ *                   ARP   the aquarium's light
  *   OCT- / OCT+ octave.   HOME + REC held 3 s: back to the first-start settings (a countdown).
- *   Settings save themselves a few seconds after the last change. */
+ *   Settings save themselves a few seconds after the last change.
+ *
+ * Added to Blop: MIDI in, a chord loop, a battery meter
+ *   MIDI IN         USB and the TRS jack: MIDI clock (tempo, Start / Stop, beat position; one source at a time), and
+ *                   notes on any channel play the 27 keys (F3 = note 53 .. G5 = 79; others fold by octaves)
+ *   REC             record the chords you play (keys or MIDI notes) into a 4-bar loop on a 16th grid; again: stop
+ *                   recording (the loop keeps playing); while the loop plays, REC overdubs
+ *   PLAY            start / stop the loop (it follows an outside MIDI clock, else the BPM)
+ *   SEQ             held 1 s: clear the loop
+ *   top right       the battery: 3 bars, "USB" when a computer powers the FM-1 */
 #include "fastmath.h"
 #include "engine.h"
 #include "data.h"
@@ -265,32 +273,80 @@ static volatile struct {
     uint32_t beat_ms, beat_seq;                   /* the last beat's time, and a count of beats */
     int32_t beat_pos;
     uint32_t last_ms;
+    uint32_t src_ms;                       /* when the clock's source last sent a clock or a transport message */
+    uint8_t port;                          /* PORT_*: the source (one at a time) */
 } ck;
 static float ck_bpm;                              /* the tempo it gives (0: no clock, BPM leads) */
 static uint32_t ck_seen_seq;
 static uint8_t ck_placed;                         /* the engine's steps follow the beats */
+
+/* MIDI notes in (USB or the TRS jack, any channel) play the 27 keys, as the panel's: F3 (note 53) .. G5 (79), a note
+ * outside folded by octaves. The 1 kHz tick queues them, the main loop plays them (key 0xFF: all notes off). */
+#define NQ_N 32u
+static volatile struct { uint8_t key[NQ_N], down[NQ_N]; uint32_t w, r; } nq;
+
+static void nq_put(int key, int down)
+{
+    if (nq.w - nq.r >= NQ_N) return;               /* full: drop */
+    nq.key[nq.w % NQ_N] = (uint8_t)key;
+    nq.down[nq.w % NQ_N] = (uint8_t)down;
+    nq.w++;
+}
+
+static int nq_get(int *key, int *down)
+{
+    uint32_t f;
+    int got = 0;
+    f = plat_lock();
+    if (nq.r != nq.w) {
+        *key = nq.key[nq.r % NQ_N]; *down = nq.down[nq.r % NQ_N];
+        nq.r++;
+        got = 1;
+    }
+    plat_unlock(f);
+    return got;
+}
+
+/* one clock at a time: the port that sends it, until it has been quiet for half a second */
+static int ck_mine(int port, uint32_t now)
+{
+    if (ck.src_ms && port != ck.port && now - ck.src_ms < 500u) return 0;
+    ck.port = (uint8_t)port;
+    ck.src_ms = now | 1u;
+    return 1;
+}
 
 void app_tick(void)
 {
     uint32_t pkt, now;
     int port;
     while (plat_midi_in(&pkt, &port)) {
-        uint32_t st = pkt >> 8 & 0xFFu;
-        if (port != PORT_USB) continue;
+        uint32_t st = pkt >> 8 & 0xFFu, d1 = pkt >> 16 & 0x7Fu, d2 = pkt >> 24 & 0x7Fu;
+        if (port != PORT_USB && port != PORT_TRS) continue;
         now = plat_ms();
         switch (st) {
         case 0xF8:
+            if (!ck_mine(port, now)) break;
             ck.t[ck.n % CK_N] = now; ck.n++; ck.last_ms = now;
             if (ck.run) {
                 ck.pos++;
                 if (ck.pos % 24 == 0) { ck.beat_ms = now; ck.beat_pos = ck.pos; ck.beat_seq++; }
             }
             break;
-        case 0xFA: ck.run = 1; ck.pos = -1; break;
-        case 0xFB: ck.run = 1; break;
-        case 0xFC: ck.run = 0; break;
-        case 0xF2: ck.pos = (int32_t)((pkt >> 16 & 0x7Fu) | (pkt >> 24 & 0x7Fu) << 7) * 6 - 1; break;
-        default: break;
+        case 0xFA: if (ck_mine(port, now)) { ck.run = 1; ck.pos = -1; } break;
+        case 0xFB: if (ck_mine(port, now)) ck.run = 1; break;
+        case 0xFC: if (ck_mine(port, now)) ck.run = 0; break;
+        case 0xF2: if (ck_mine(port, now)) ck.pos = (int32_t)(d1 | d2 << 7) * 6 - 1; break;
+        default:
+            if ((st & 0xF0u) == 0x90u || (st & 0xF0u) == 0x80u) {   /* note on / off (on with velocity 0 = off) */
+                int k = (int)d1 - 53;
+                while (k < 0) k += 12;
+                while (k >= NKEYS) k -= 12;
+                nq_put(k, (st & 0xF0u) == 0x90u && d2 > 0u);
+            } else if ((st & 0xF0u) == 0xB0u && d1 == 123u) {       /* CC 123: all notes off */
+                nq_put(0xFF, 0);
+            }
+            break;
         }
     }
 }
@@ -315,7 +371,7 @@ static void clock_follow(uint32_t now)
     if (bpm > 0.0f) {
         float b = ck_bpm > 0.0f ? ck_bpm + 0.25f * (bpm - ck_bpm) : bpm;
         b = (float)(int32_t)(b * 10.0f + 0.5f) * 0.1f;               /* to a tenth */
-        if (ck_bpm <= 0.0f) app_say("MIDI SYNC", "TEMPO FROM USB");
+        if (ck_bpm <= 0.0f) app_say("MIDI SYNC", ck.port == PORT_TRS ? "TEMPO FROM JACK" : "TEMPO FROM USB");
         if (b != ck_bpm) { ck_bpm = b; send_params(); }
         if (seq != ck_seen_seq) {
             ck_seen_seq = seq;
@@ -402,6 +458,132 @@ static void stop(void)
 
 static void rechord(void) { if (active && cur_idx >= 0) play(cur_idx); }
 
+/* ------------------------------------------------------------------ chord loop --- */
+/* A basic looper for the chords you play (panel keys or MIDI notes). REC records the key presses on a 16th-note grid
+ * into a loop of 4 bars (64 steps), PLAY plays it, SEQ (held) clears it. The loop follows an outside MIDI clock when
+ * the host plays (bar-aligned to it), else the BPM. It is not saved: switching off forgets it. */
+#define SQ_STEPS 64
+#define SQ_MAX 96
+enum { SQE_DOWN, SQE_UP, SQE_STOP };                 /* a key went down / up; the same key again stopped the chord */
+
+static struct {
+    struct { uint8_t step, key, kind, skip; } ev[SQ_MAX];   /* skip: recorded just ahead of the step: not played once */
+    uint8_t n, play, rec, ext;
+    int32_t last;                                    /* the last step handled (counted from the start) */
+    int32_t cur;                                     /* the step now */
+    int32_t pos;                                     /* the host's clock position (24 a beat), when it leads */
+    float acc;                                       /* the step now, fractional (the internal clock) */
+    uint32_t last_ms;
+} sq;
+
+static void key_up(int k)
+{
+    if (held_idx != k) return;
+    held_idx = -1;
+    if (!set.rhythm) stop();
+}
+
+static void sq_clock(uint32_t now)
+{
+    uint32_t f;
+    int32_t pos, run;
+    f = plat_lock();
+    pos = ck.pos; run = ck.run;
+    plat_unlock(f);
+    if (ck_bpm > 0.0f && run && pos >= 0) {          /* the host plays: its position is the loop's */
+        sq.ext = 1; sq.pos = pos; sq.cur = pos / 6; sq.acc = (float)pos * (1.0f / 6.0f);
+    } else {                                         /* our own clock: 16ths at the tempo */
+        sq.ext = 0;
+        sq.acc += (float)(now - sq.last_ms) * (ck_bpm > 0.0f ? ck_bpm : (float)set.bpm) * (1.0f / 15000.0f);
+        sq.cur = (int32_t)sq.acc;
+    }
+    sq.last_ms = now;
+}
+
+static void sq_fire(int step)
+{
+    int i;
+    for (i = 0; i < sq.n; i++) {
+        if (sq.ev[i].step != step) continue;
+        if (sq.ev[i].skip) { sq.ev[i].skip = 0; continue; }
+        switch (sq.ev[i].kind) {
+        case SQE_DOWN: held_idx = sq.ev[i].key; play(sq.ev[i].key); break;
+        case SQE_UP: key_up(sq.ev[i].key); break;
+        default: if (active) stop(); held_idx = -1; break;
+        }
+    }
+}
+
+static void sq_tick(uint32_t now)
+{
+    if (!sq.play) return;
+    sq_clock(now);
+    if (sq.cur < sq.last || sq.cur - sq.last > 16) sq.last = sq.cur - 1;     /* the host jumped: carry on from there */
+    while (sq.last < sq.cur) { sq.last++; sq_fire((int)(sq.last % SQ_STEPS)); }
+}
+
+static void sq_start(uint32_t now)
+{
+    int i;
+    for (i = 0; i < sq.n; i++) sq.ev[i].skip = 0;
+    sq.acc = 0.0f; sq.last_ms = now;
+    sq_clock(now);
+    sq.last = sq.cur - 1;                            /* the step under way plays at once */
+    sq.play = 1;
+}
+
+static void sq_stop(void)
+{
+    sq.play = 0; sq.rec = 0;
+    if (active && held_idx < 0) stop();
+}
+
+static void sq_record(int k, int kind, uint32_t now)
+{
+    int32_t q;
+    if (!sq.rec) return;
+    if (sq.n >= SQ_MAX) { sq.rec = 0; app_say("LOOP", "FULL"); return; }
+    sq_clock(now);
+    q = sq.ext ? (sq.pos + 3) / 6 : (int32_t)(sq.acc + 0.5f);              /* the nearest 16th */
+    sq.ev[sq.n].step = (uint8_t)(q % SQ_STEPS);
+    sq.ev[sq.n].key = (uint8_t)k;
+    sq.ev[sq.n].kind = (uint8_t)kind;
+    sq.ev[sq.n].skip = (uint8_t)(q > sq.last);                              /* its step is still to come: it just sounded */
+    sq.n++;
+}
+
+/* a key from the panel or a MIDI note: sounds, and is recorded */
+static void live_down(int k, uint32_t now)
+{
+    int stopped = 0;
+    /* with a rhythm the chord keeps playing: the same key again stops it */
+    if (set.rhythm && active && held_idx < 0 && cur_idx == k) { stop(); stopped = 1; }
+    else { held_idx = k; play(k); }
+    sq_record(k, stopped ? SQE_STOP : SQE_DOWN, now);
+}
+
+static void live_up(int k, uint32_t now)
+{
+    if (held_idx == k) sq_record(k, SQE_UP, now);
+    key_up(k);
+}
+
+static void sq_rec_btn(uint32_t now)
+{
+    if (sq.rec) { sq.rec = 0; app_say("LOOP", "REC OFF"); return; }
+    sq.rec = 1;
+    if (!sq.play) sq_start(now);
+    app_say("LOOP", sq.n ? "OVERDUB" : "RECORDING");
+}
+
+static void sq_play_btn(uint32_t now)
+{
+    if (sq.play) { sq_stop(); app_say("LOOP", "STOPPED"); return; }
+    if (!sq.n) { app_say("LOOP", "EMPTY: PRESS REC"); return; }
+    sq_start(now);
+    app_say("LOOP", "PLAYING");
+}
+
 /* ------------------------------------------------------------------ pages --- */
 enum { PG_MAIN, PG_FX, PG_ACC, PG_GROOVE, PG_BASS, PG_DECOR, PG_DRUMS, NPAGE };
 static const char *const PAGE_NAME[NPAGE] = {"MAIN", "FX", "CHORDS", "GROOVE", "BASS", "DECOR", "DRUMS"};
@@ -484,6 +666,8 @@ static struct {
     uint8_t help, help_drawn, home_long;
     uint32_t reset_at;                   /* HOME + REC held since (0: not) */
     uint8_t reset_shown, reset_done;
+    uint32_t seq_at;                       /* SEQ held since (0: not) */
+    uint8_t seq_done;
     uint8_t bowl, dark, clean;           /* fun: the bowl view, the light off, no info on the screen */
 } ui;
 static void fun(int k);                  /* the bottom row (screen part) */
@@ -627,10 +811,12 @@ static void button(int k)
         eng_muffle(ui.bowl ? 1.0f : 0.0f);
         return;
     case B_REC:
-        if ((ui.btn >> B_HOME) & 1u) return;      /* HOME + REC: the reset (input), not food */
-        fun(k);
+        if ((ui.btn >> B_HOME) & 1u) return;      /* HOME + REC: the reset (input), not the loop */
+        sq_rec_btn(plat_ms());
         return;
-    case B_ARP: case B_SEQ: case B_PLAY: fun(k); return;
+    case B_PLAY: sq_play_btn(plat_ms()); return;
+    case B_SEQ: app_say("LOOP", "HOLD 1 S TO CLEAR"); ui.seq_at = plat_ms() | 1u; ui.seq_done = 0; return;
+    case B_ARP: fun(k); return;
     case B_OCTDN:
     case B_OCTUP:
         set.octave = (int8_t)clamp(set.octave + (k == B_OCTUP ? 1 : -1), -2, 2);
@@ -650,15 +836,18 @@ static void input(void)
     clock_follow(now);
     for (k = 0; k < NKEYS; k++) {
         uint32_t bit = 1u << k;
-        if ((keys & bit) && !(ui.keys & bit)) {
-            /* with a rhythm the chord keeps playing: the same key again stops it */
-            if (set.rhythm && active && held_idx < 0 && cur_idx == (int)k) stop();
-            else { held_idx = (int)k; play((int)k); }
-        } else if (!(keys & bit) && (ui.keys & bit) && held_idx == (int)k) {
-            held_idx = -1;
-            if (!set.rhythm) stop();
+        if ((keys & bit) && !(ui.keys & bit)) live_down((int)k, now);
+        else if (!(keys & bit) && (ui.keys & bit)) live_up((int)k, now);
+    }
+    {   /* MIDI notes (USB, the TRS jack) */
+        int mk, md;
+        while (nq_get(&mk, &md)) {
+            if (mk == 0xFF) { if (active) stop(); held_idx = -1; }          /* all notes off */
+            else if (md) live_down(mk, now);
+            else live_up(mk, now);
         }
     }
+    sq_tick(now);
     for (k = 0; k < NB; k++) {
         uint32_t bit = 1u << k;
         if ((btn & bit) && !(ui.btn & bit)) button((int)k);
@@ -690,6 +879,16 @@ static void input(void)
         if (!ui.reset_done) app_say("RESET", "CANCELLED");
         ui.reset_at = 0;
     }
+    /* SEQ held 1 s: clear the loop */
+    if ((btn >> B_SEQ) & 1u) {
+        if (ui.seq_at && !ui.seq_done && (int32_t)(now - ui.seq_at) >= 1000) {   /* (signed: seq_at may be a ms newer than now) */
+            ui.seq_done = 1;
+            sq_stop();
+            sq.n = 0;
+            app_say("LOOP", "CLEARED");
+        }
+    } else ui.seq_at = 0;
+
     /* HOME: a short press, back to the main page; held, the help screen while held */
     if ((btn >> B_HOME) & 1u) {
         if (!ui.home_long && now - ui.home_at > 600u) { ui.home_long = 1; ui.help = 1; ui.help_drawn = 0; }
@@ -714,6 +913,8 @@ static void input(void)
     if (ui.bowl) lit_btn |= 1u << B_SAVE;
     if (ui.dark) lit_btn |= 1u << B_ARP;
     if (ui.clean) lit_btn |= LED_PLAY_GREEN;
+    if (sq.rec) lit_btn |= 1u << B_REC;                    /* the loop: REC lit while recording, PLAY green while it plays */
+    if (sq.play) lit_btn |= LED_PLAY_GREEN;
     /* OCT- / OCT+: lit on the side the octave went, blinking at two octaves */
     if (set.octave) {
         uint32_t ob = 1u << (set.octave < 0 ? B_OCTDN : B_OCTUP);
@@ -1409,22 +1610,8 @@ static void draw_cells(int r0)
 /* ---- the bottom row */
 static void fun(int k)
 {
-    uint32_t now = plat_ms();
-    int i;
     switch (k) {
     case B_ARP: ui.dark ^= 1u; break;                                          /* the light */
-    case B_SEQ: sc.rot_at = now; break;                                        /* a pirouette */
-    case B_PLAY: ui.clean ^= 1u; break;                                        /* just the picture */
-    case B_REC:                                                                /* food */
-        for (i = 0; i < NFLAKE; i++) {
-            sc.fl[i].on = 1;
-            sc.fl[i].x = fm_clampf(sc.x + (srnd() - 0.5f) * 36.0f, 6.0f, 74.0f);
-            sc.fl[i].y = (float)BAND_TOP + 1.0f - srnd() * 6.0f;
-            sc.fl[i].v = 4.0f + srnd() * 4.0f;
-            sc.fl[i].ph = srnd();
-            sc.fl[i].at = now;
-        }
-        break;
     default: break;
     }
 }
@@ -1570,6 +1757,20 @@ static void scene_step(uint32_t now, float dt)
 /* ---- the info bands, crisp over the picture */
 static uint16_t page_col(void) { const uint8_t *c = PAGE_RGB[set.page]; return RGB(c[0], c[1], c[2]); }
 
+/* the battery, top right: 3 bars (plat_battery 0..3: empty blinks red); "USB" when a computer powers the FM-1 */
+static void draw_battery(int32_t x, int32_t y)
+{
+    int b = plat_battery(), i;
+    uint16_t c;
+    if (b < 0) return;                                  /* not read yet */
+    if (b >= 4) { cv_text(x, y - 1, &FONT_T, "USB", RGB(150, 146, 160)); return; }
+    c = b == 0 ? ((plat_ms() / 400u) & 1u ? RGB(255, 80, 80) : RGB(90, 60, 70)) : b == 1 ? RGB(255, 190, 70) : RGB(140, 230, 150);
+    cv_rect(x, y, 20, 1, c); cv_rect(x, y + 9, 20, 1, c);
+    cv_rect(x, y, 1, 10, c); cv_rect(x + 19, y, 1, 10, c);
+    cv_rect(x + 20, y + 3, 2, 4, c);                    /* the terminal */
+    for (i = 0; i < b; i++) cv_rect(x + 2 + i * 6, y + 2, 4, 6, c);
+}
+
 static void draw_top_text(void)
 {
     const char *chord = active ? chord_txt : (chord_txt[0] ? chord_txt : "BLOP");
@@ -1588,6 +1789,7 @@ static void draw_top_text(void)
     }
     cv_text(8, 9, &FONT_L, chord, active ? RGB(250, 248, 252) : RGB(170, 166, 180));
     cv_text(232 - text_w(&FONT_S, NOTE[set.key]), 19, &FONT_S, NOTE[set.key], RGB(200, 196, 210));
+    draw_battery(232 - text_w(&FONT_S, NOTE[set.key]) - 34, 22);
 }
 
 static void draw_bottom_text(void)       /* in the second canvas: y 0 = screen row 120 */
@@ -1598,6 +1800,18 @@ static void draw_bottom_text(void)       /* in the second canvas: y 0 = screen r
     char t[32];
     cv_rect(6, y0 + 1, tw, 13, pc);
     cv_text(11, y0 + 1, &FONT_T, PAGE_NAME[set.page], RGB(0, 0, 0));
+    if (sq.play || sq.rec || sq.n) {                    /* the loop: REC / LOOP, and the bar.beat while it runs */
+        char n[8];
+        int32_t st = sq.cur % SQ_STEPS;
+        t[0] = 0;
+        text_cat(t, sq.rec ? "REC" : "LOOP");
+        if (sq.play) {
+            text_cat(t, " ");
+            int_text(st / 16 + 1, n); text_cat(t, n); text_cat(t, ".");
+            int_text(st % 16 / 4 + 1, n); text_cat(t, n);
+        } else text_cat(t, " STOP");
+        cv_text(6 + tw + 8, y0 + 1, &FONT_T, t, sq.rec ? RGB(255, 100, 100) : RGB(140, 230, 150));
+    }
     t[0] = 0;
     text_cat(t, set.rhythm ? RHYTHM_NAME[set.rhythm] : "RHYTHM OFF");
     if (set.drums) text_cat(t, " + DRUMS");
@@ -1688,6 +1902,11 @@ int app_expect(const char *what, int *got)
     else if (!strcmp(what, "bsound")) *got = set.bsound;
     else if (!strcmp(what, "creature")) *got = set.creature;
     else if (!strcmp(what, "reverb")) *got = set.reverb;
+    else if (!strcmp(what, "loop_n")) *got = sq.n;
+    else if (!strcmp(what, "loop_play")) *got = sq.play;
+    else if (!strcmp(what, "loop_rec")) *got = sq.rec;
+    else if (!strcmp(what, "loop_step")) *got = (int)(sq.cur % SQ_STEPS);
+    else if (!strcmp(what, "clock_port")) *got = ck.port;
     else return 0;
     return 1;
 }

@@ -176,27 +176,13 @@ shot bowl.png
 tap SAVE
 wait 600
 expect bowl 0
-tap REC
-wait 700
-shot food.png
-wait 2500
-shot food2.png
 tap ARP
 wait 500
 expect dark 1
 shot dark.png
 tap ARP
 wait 30
-tap PLAY
-wait 600
-expect clean 1
-shot clean.png
-tap PLAY
-wait 30
-expect clean 0
-tap SEQ
-wait 300
-shot pirouette.png
+# (REC, PLAY and SEQ run the chord loop now: tests/loop.txt)
 # HOME held: the help screen
 press HOME
 wait 900
